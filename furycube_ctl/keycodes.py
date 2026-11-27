@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+KC_NO = 0x0000
+KC_TRNS = 0x0001
+
 
 @dataclass(frozen=True)
 class KeycodeDef:

@@ -13,6 +13,7 @@ from .battery import get_battery_status
 from .hid_transport import HidrawTransport, TransportError, discover_via_devices
 from .keycodes import keycode_label, keycode_name, parse_keycode
 from .layout import LAYER_NAMES, LAYOUT_ROWS
+from .led_shortcuts import find_led_shortcuts, missing_led_functions
 from .via_protocol import (
     EFFECT_NAMES,
     FurycubeViaClient,
@@ -161,6 +162,38 @@ def _cmd_led(args: argparse.Namespace) -> int:
         t.close()
 
 
+def _cmd_led_shortcuts(args: argparse.Namespace) -> int:
+    t, client = _open_client(args.device)
+    try:
+        layers = client.read_all_layers(min(client.get_layer_count(), 4))
+    finally:
+        t.close()
+    shortcuts = find_led_shortcuts(layers)
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {**asdict(sc), "code": f"0x{sc.code:04X}", "name": keycode_name(sc.code), "os": sc.os_label}
+                    for sc in shortcuts
+                ],
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if not shortcuts:
+        print("Không tìm thấy phím LED nào trong keymap.")
+        return 0
+    for sc in shortcuts:
+        print(f"  [{sc.os_label}] {sc.combo:<14} {sc.title:<26} {keycode_name(sc.code)} (0x{sc.code:04X})")
+    for layer in (1, 3):
+        missing = missing_led_functions(layers, layer)
+        if missing:
+            names = ", ".join(keycode_name(c) for c in missing)
+            print(f"  Chưa gán trên Layer {layer}: {names}")
+    return 0
+
+
 def _cmd_keymap(args: argparse.Namespace) -> int:
     t, client = _open_client(args.device)
     try:
@@ -235,11 +268,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="furycube-f75-ctl",
         description="Điều khiển bàn phím Furycube F75 Ultra (VIA Raw HID) trên Linux",
+        epilog="Chạy không tham số để mở giao diện đồ họa GTK4.",
     )
     parser.add_argument("-d", "--device", help="Đường dẫn thiết bị /dev/hidrawX (mặc định tự nhận)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False, metavar="command")
 
     p_status = sub.add_parser("status", help="Xem thông tin thiết bị, firmware, LED và pin")
     p_status.add_argument("--json", action="store_true", help="Xuất JSON")
@@ -256,7 +290,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_led_get.add_argument("--json", action="store_true")
     p_led_get.set_defaults(func=_cmd_led)
 
-    p_led_set = led_sub.add_parser("set", help="Chỉnh LED RGB")
+    p_led_sc = led_sub.add_parser("shortcuts", help="Liệt kê tổ hợp phím LED có trong keymap thật")
+    p_led_sc.add_argument("--json", action="store_true")
+    p_led_sc.set_defaults(func=_cmd_led_shortcuts)
+
+    p_led_set = led_sub.add_parser("set", help="(Thử nghiệm) Gửi gói VIA LED — không tác dụng trên fw v10.04")
     p_led_set.add_argument("--brightness", type=int, help="Độ sáng (0-255)")
     p_led_set.add_argument("--effect", type=int, help="Mã hiệu ứng (0-24)")
     p_led_set.add_argument("--speed", type=int, help="Tốc độ (0-4)")
@@ -300,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "gui":
+    if args.command is None or args.command == "gui":
         from .gui import main as gui_main
 
         return gui_main(["--smoke-test"] if getattr(args, "smoke_test", False) else [])

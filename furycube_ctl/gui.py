@@ -27,17 +27,15 @@ from .keycodes import (
     keycode_name,
     parse_keycode,
 )
-from .layout import LAYER_NAMES, LAYOUT_ROWS, KeySpec
+from .layout import LAYER_NAMES, LAYOUT_ROWS
+from .led_shortcuts import LED_FUNCTIONS, find_led_shortcuts, free_keys, key_label, missing_led_functions
 from .via_protocol import (
     EFFECT_NAMES,
     MAX_EFFECT_ID,
     MAX_SPEED_ID,
     FurycubeViaClient,
     LightingWriteMode,
-    ProtocolError,
     RgbState,
-    qmk_hsv_to_rgb,
-    rgb_to_qmk_hsv,
 )
 
 CSS_STYLES = """
@@ -112,7 +110,7 @@ button.keycap.keycap-empty {
 
 
 class FurycubeWindow(Adw.ApplicationWindow):
-    """Main Libadwaita window with LED RGB, 4-Layer Keymap, and Macro/Device tabs."""
+    """Main Libadwaita window with 4-Layer Keymap, LED shortcuts, and Macro/Device tabs."""
 
     def __init__(self, app: Adw.Application, smoke_test: bool = False) -> None:
         super().__init__(application=app, title=APP_NAME)
@@ -135,8 +133,6 @@ class FurycubeWindow(Adw.ApplicationWindow):
         self._selected_coord: tuple[int, int] = (0, 0)
         self._key_buttons: dict[tuple[int, int], Gtk.Button] = {}
 
-        self._suppress_rgb_signals = False
-        self._rgb_debounce_id: int = 0
         self._write_mode: LightingWriteMode = "both"
 
         self._build_ui()
@@ -179,193 +175,133 @@ class FurycubeWindow(Adw.ApplicationWindow):
         refresh_btn.connect("clicked", lambda *_: self.refresh_all_async(initial=False))
         header.pack_end(refresh_btn)
 
-        # Tabs
-        rgb_page = self._build_rgb_tab()
+        # Tabs (Keymap is the default/first tab)
         keymap_page = self._build_keymap_tab()
+        led_page = self._build_led_tab()
         device_page = self._build_device_macro_tab()
 
-        self._stack.add_titled_with_icon(rgb_page, "rgb", "Đèn LED RGB", "weather-clear-symbolic")
         self._stack.add_titled_with_icon(keymap_page, "keymap", "Keymap (4 Layer)", "input-keyboard-symbolic")
+        self._stack.add_titled_with_icon(led_page, "led", "Phím tắt LED", "weather-clear-symbolic")
         self._stack.add_titled_with_icon(device_page, "device", "Macro & Thiết bị", "battery-good-symbolic")
+        self._stack.set_visible_child_name("keymap")
+        self._refresh_led_shortcuts()
 
         root_box.append(self._stack)
 
-    def _build_rgb_tab(self) -> Gtk.Widget:
+    def _build_led_tab(self) -> Gtk.Widget:
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
         banner = Adw.Banner(
             title=(
-                "Lưu ý firmware VIA v10.04: probe tự động ghi nhận lệnh 0x07 không làm thay đổi "
-                "giá trị đọc về 0x08. Hãy thử chỉnh để kiểm tra đèn vật lý, hoặc nhấn Fn + ↑/↓/PgDn rồi bấm Đọc lại."
+                "Firmware VIA v10.04 không cho chỉnh LED qua USB — hãy dùng tổ hợp phím cứng bên dưới "
+                "(đọc trực tiếp từ keymap), hoặc gán thêm chức năng LED vào phím trống."
             )
         )
         banner.set_revealed(True)
         outer.append(banner)
 
-        clamp = Adw.Clamp(maximum_size=760)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        outer.append(scroll)
+
+        clamp = Adw.Clamp(maximum_size=780)
         clamp.set_margin_top(16)
         clamp.set_margin_bottom(18)
         clamp.set_margin_start(18)
         clamp.set_margin_end(18)
-
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_vexpand(True)
         scroll.set_child(clamp)
-        outer.append(scroll)
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
         clamp.set_child(content)
 
-        # Preview card
-        preview_group = Adw.PreferencesGroup(title="Trạng thái LED hiện tại")
-        content.append(preview_group)
-
-        preview_row = Adw.ActionRow(title="Màu &amp; Chế độ đang chọn", subtitle="Cập nhật trực tiếp lên RAM bàn phím")
-        self._rgb_swatch_css = Gtk.CssProvider()
-        self._rgb_swatch = Gtk.Box()
-        self._rgb_swatch.add_css_class("rgb-swatch")
-        self._rgb_swatch.get_style_context().add_provider(
-            self._rgb_swatch_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        # Existing combos (filled dynamically from the real keymap)
+        self._led_existing_group = Adw.PreferencesGroup(
+            title="Tổ hợp phím LED hiện có",
+            description="Quét Layer 0–3 thực tế trên bàn phím. Fn = phím MO(1)/MO(3).",
         )
-        self._rgb_swatch.set_valign(Gtk.Align.CENTER)
-        self._rgb_summary_lbl = Gtk.Label(label="--")
-        self._rgb_summary_lbl.add_css_class("dim-label")
-        self._rgb_summary_lbl.add_css_class("mono")
-        preview_row.add_suffix(self._rgb_summary_lbl)
-        preview_row.add_suffix(self._rgb_swatch)
-        preview_group.add(preview_row)
+        content.append(self._led_existing_group)
+        self._led_existing_rows: list[Gtk.Widget] = []
 
-        # Controls group
-        ctrl_group = Adw.PreferencesGroup(title="Điều khiển ánh sáng")
-        content.append(ctrl_group)
+        # Quick assign
+        assign_group = Adw.PreferencesGroup(
+            title="Gán nhanh chức năng LED",
+            description="Ghi thẳng mã phím Furycube vào một phím đang trống (▽ / No) trên layer Fn.",
+        )
+        content.append(assign_group)
 
-        # Effect dropdown
-        effect_names = [EFFECT_NAMES.get(i, f"{i} — Hiệu ứng #{i}") for i in range(MAX_EFFECT_ID + 1)]
-        self._effect_row = Adw.ComboRow(title="Hiệu ứng LED (Effect)")
-        self._effect_row.set_model(Gtk.StringList.new(effect_names))
-        self._effect_row.connect("notify::selected", self._on_rgb_control_changed)
-        ctrl_group.add(self._effect_row)
+        self._led_target_row = Adw.ComboRow(title="Layer đích")
+        self._led_target_row.set_model(
+            Gtk.StringList.new(["Win Fn (Layer 1)", "Mac Fn (Layer 3)", "Cả hai (Layer 1 + 3)"])
+        )
+        self._led_target_row.connect("notify::selected", lambda *_: self._refresh_led_assign_choices())
+        assign_group.add(self._led_target_row)
 
-        # Brightness slider
-        self._bri_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 255, 1)
-        self._bri_scale.set_hexpand(True)
-        self._bri_scale.set_size_request(240, -1)
-        self._bri_scale.set_draw_value(False)
-        self._bri_val_lbl = Gtk.Label(label="100%")
-        self._bri_val_lbl.set_width_chars(9)
-        self._bri_val_lbl.add_css_class("mono")
-        self._bri_scale.connect("value-changed", self._on_rgb_control_changed)
-        bri_row = Adw.ActionRow(title="Độ sáng (Brightness)")
-        bri_row.add_suffix(self._bri_scale)
-        bri_row.add_suffix(self._bri_val_lbl)
-        ctrl_group.add(bri_row)
+        self._led_func_row = Adw.ComboRow(title="Chức năng LED")
+        self._led_func_model = Gtk.StringList.new([t for _c, t in LED_FUNCTIONS])
+        self._led_func_row.set_model(self._led_func_model)
+        assign_group.add(self._led_func_row)
 
-        # Speed slider
-        self._spd_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, MAX_SPEED_ID, 1)
-        self._spd_scale.set_hexpand(True)
-        self._spd_scale.set_size_request(240, -1)
-        self._spd_scale.set_draw_value(False)
-        self._spd_scale.set_round_digits(0)
-        for mark in range(MAX_SPEED_ID + 1):
-            self._spd_scale.add_mark(mark, Gtk.PositionType.BOTTOM, None)
-        self._spd_val_lbl = Gtk.Label(label="2")
-        self._spd_val_lbl.set_width_chars(9)
-        self._spd_val_lbl.add_css_class("mono")
-        self._spd_scale.connect("value-changed", self._on_rgb_control_changed)
-        spd_row = Adw.ActionRow(title="Tốc độ hiệu ứng (Speed)")
-        spd_row.add_suffix(self._spd_scale)
-        spd_row.add_suffix(self._spd_val_lbl)
-        ctrl_group.add(spd_row)
+        self._led_key_row = Adw.ComboRow(title="Phím trống", subtitle="Chỉ liệt kê phím đang ▽/No trên layer đích")
+        self._led_key_model = Gtk.StringList.new([])
+        self._led_key_row.set_model(self._led_key_model)
+        self._led_free_keys: list[tuple[int, int]] = []
+        assign_group.add(self._led_key_row)
 
-        # Color picker + Hue / Sat
-        color_row = Adw.ActionRow(title="Bộ chọn màu (Color Picker)")
-        dialog = Gtk.ColorDialog(title="Chọn màu LED RGB", with_alpha=False)
-        self._color_btn = Gtk.ColorDialogButton(dialog=dialog)
-        self._color_btn.set_valign(Gtk.Align.CENTER)
-        self._color_btn.connect("notify::rgba", self._on_color_dialog_picked)
-        color_row.add_suffix(self._color_btn)
-        ctrl_group.add(color_row)
+        assign_btn_row = Adw.ActionRow(title="Ghi vào bàn phím")
+        self._led_assign_btn = Gtk.Button(label="Gán phím")
+        self._led_assign_btn.add_css_class("suggested-action")
+        self._led_assign_btn.set_valign(Gtk.Align.CENTER)
+        self._led_assign_btn.connect("clicked", lambda *_: self._on_led_assign_clicked())
+        assign_btn_row.add_suffix(self._led_assign_btn)
+        assign_group.add(assign_btn_row)
 
-        self._hue_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 255, 1)
-        self._hue_scale.set_hexpand(True)
-        self._hue_scale.set_size_request(240, -1)
-        self._hue_scale.set_draw_value(False)
-        self._hue_val_lbl = Gtk.Label(label="170")
-        self._hue_val_lbl.set_width_chars(9)
-        self._hue_val_lbl.add_css_class("mono")
-        self._hue_scale.connect("value-changed", self._on_rgb_control_changed)
-        hue_row = Adw.ActionRow(title="Sắc độ (Hue 0–255)")
-        hue_row.add_suffix(self._hue_scale)
-        hue_row.add_suffix(self._hue_val_lbl)
-        ctrl_group.add(hue_row)
-
-        self._sat_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 255, 1)
-        self._sat_scale.set_hexpand(True)
-        self._sat_scale.set_size_request(240, -1)
-        self._sat_scale.set_draw_value(False)
-        self._sat_val_lbl = Gtk.Label(label="239")
-        self._sat_val_lbl.set_width_chars(9)
-        self._sat_val_lbl.add_css_class("mono")
-        self._sat_scale.connect("value-changed", self._on_rgb_control_changed)
-        sat_row = Adw.ActionRow(title="Độ bão hòa (Saturation 0–255)")
-        sat_row.add_suffix(self._sat_scale)
-        sat_row.add_suffix(self._sat_val_lbl)
-        ctrl_group.add(sat_row)
-
-        # Quick presets
-        preset_group = Adw.PreferencesGroup(title="Màu nhanh (Presets)")
-        content.append(preset_group)
-        preset_flow = Gtk.FlowBox()
-        preset_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-        preset_flow.set_column_spacing(6)
-        preset_flow.set_row_spacing(6)
-        presets = [
-            ("Trắng", 255, 0, 255),
-            ("Đỏ", 0, 255, 255),
-            ("Cam", 21, 255, 255),
-            ("Vàng", 43, 255, 255),
-            ("Xanh lá", 85, 255, 255),
-            ("Cyan", 128, 255, 255),
-            ("Xanh dương", 170, 255, 255),
-            ("Tím", 195, 255, 255),
-            ("Hồng", 230, 255, 255),
-            ("Tắt LED", 0, 0, 0),
-        ]
-        for label, h, s, b in presets:
-            btn = Gtk.Button(label=label)
-            btn.connect("clicked", lambda _w, hue=h, sat=s, bri=b: self._apply_preset(hue, sat, bri))
-            preset_flow.append(btn)
-        preset_group.add(preset_flow)
-
-        # Advanced protocol mode expander
-        adv_group = Adw.PreferencesGroup()
+        # Advanced: raw VIA lighting experiment (stubs on fw v10.04)
+        adv_group = Adw.PreferencesGroup(title="Nâng cao")
         content.append(adv_group)
-        exp = Adw.ExpanderRow(title="Tùy chọn giao thức ghi (Nâng cao)")
+        exp = Adw.ExpanderRow(
+            title="Thử nghiệm VIA Lighting (0x07 / 0x08)",
+            subtitle="Không có tác dụng trên firmware v10.04 — chỉ để thử firmware khác",
+        )
+        adv_group.add(exp)
+
+        effect_names = [EFFECT_NAMES.get(i, f"{i} — Hiệu ứng #{i}") for i in range(MAX_EFFECT_ID + 1)]
+        self._effect_row = Adw.ComboRow(title="Hiệu ứng (Effect)")
+        self._effect_row.set_model(Gtk.StringList.new(effect_names))
+        exp.add_row(self._effect_row)
+
+        def scale_row(title: str, upper: int) -> Gtk.Scale:
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, upper, 1)
+            scale.set_hexpand(True)
+            scale.set_size_request(240, -1)
+            scale.set_draw_value(True)
+            scale.set_digits(0)
+            row = Adw.ActionRow(title=title)
+            row.add_suffix(scale)
+            exp.add_row(row)
+            return scale
+
+        self._bri_scale = scale_row("Độ sáng (0–255)", 255)
+        self._spd_scale = scale_row(f"Tốc độ (0–{MAX_SPEED_ID})", MAX_SPEED_ID)
+        self._hue_scale = scale_row("Hue (0–255)", 255)
+        self._sat_scale = scale_row("Saturation (0–255)", 255)
+
         mode_row = Adw.ComboRow(title="Định dạng gói VIA gửi đi")
         mode_row.set_model(
-            Gtk.StringList.new(
-                [
-                    "Cả hai (VIA v9 + VIA v11)",
-                    "Chỉ VIA v9 (0x80..0x83)",
-                    "Chỉ VIA v11 (Channel 3)",
-                ]
-            )
+            Gtk.StringList.new(["Cả hai (VIA v9 + VIA v11)", "Chỉ VIA v9 (0x80..0x83)", "Chỉ VIA v11 (Channel 3)"])
         )
         mode_row.connect("notify::selected", self._on_write_mode_changed)
         exp.add_row(mode_row)
-        adv_group.add(exp)
 
-        # Bottom buttons
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_box.set_halign(Gtk.Align.END)
-        read_btn = Gtk.Button(label="Đọc lại từ phím")
+        btn_row = Adw.ActionRow(title="Gói lệnh thô")
+        read_btn = Gtk.Button(label="Đọc 0x08")
+        read_btn.set_valign(Gtk.Align.CENTER)
         read_btn.connect("clicked", lambda *_: self._reload_rgb_async())
-        save_btn = Gtk.Button(label="Lưu vào phím (EEPROM)")
-        save_btn.add_css_class("suggested-action")
-        save_btn.connect("clicked", lambda *_: self._save_rgb_async())
-        btn_box.append(read_btn)
-        btn_box.append(save_btn)
-        content.append(btn_box)
+        send_btn = Gtk.Button(label="Gửi thử 0x07")
+        send_btn.set_valign(Gtk.Align.CENTER)
+        send_btn.connect("clicked", lambda *_: self._send_rgb_test_async())
+        btn_row.add_suffix(read_btn)
+        btn_row.add_suffix(send_btn)
+        exp.add_row(btn_row)
 
         return outer
 
@@ -651,6 +587,7 @@ class FurycubeWindow(Adw.ApplicationWindow):
             self._apply_rgb_to_widgets(self._rgb_state)
             self._refresh_keymap_buttons()
             self._update_selected_key_inspector()
+            self._refresh_led_shortcuts()
             self._apply_device_info_widgets(res["bat"])
             self._apply_macros_to_widgets()
             if not initial:
@@ -680,40 +617,85 @@ class FurycubeWindow(Adw.ApplicationWindow):
         self._update_battery_row(bat)
         self._toast(f"Chưa kết nối được bàn phím: {exc}")
 
-    # ---------------- RGB Handlers ----------------
+    # ---------------- LED Shortcut Handlers ----------------
+
+    def _led_target_layers(self) -> list[int]:
+        idx = self._led_target_row.get_selected()
+        return {0: [1], 1: [3]}.get(idx, [1, 3])
+
+    def _refresh_led_shortcuts(self) -> None:
+        for row in self._led_existing_rows:
+            self._led_existing_group.remove(row)
+        self._led_existing_rows.clear()
+
+        shortcuts = find_led_shortcuts(self._layers)
+        if not shortcuts:
+            row = Adw.ActionRow(
+                title="Chưa đọc được keymap hoặc không có phím LED nào",
+                subtitle="Bấm nút Làm mới trên thanh tiêu đề sau khi cắm bàn phím",
+            )
+            self._led_existing_group.add(row)
+            self._led_existing_rows.append(row)
+        for sc in shortcuts:
+            row = Adw.ActionRow(title=sc.combo, subtitle=f"{sc.title} • {sc.os_label} (Layer {sc.layer})")
+            row.set_use_markup(False)
+            code_lbl = Gtk.Label(label=f"{keycode_name(sc.code)} · 0x{sc.code:04X}")
+            code_lbl.add_css_class("dim-label")
+            code_lbl.add_css_class("mono")
+            row.add_suffix(code_lbl)
+            self._led_existing_group.add(row)
+            self._led_existing_rows.append(row)
+
+        self._refresh_led_assign_choices()
+
+    def _refresh_led_assign_choices(self) -> None:
+        targets = self._led_target_layers()
+        # Mark functions not yet available on the first target layer
+        missing = set(missing_led_functions(self._layers, targets[0]))
+        titles = [f"{t}{'  (chưa có)' if c in missing else ''}" for c, t in LED_FUNCTIONS]
+        prev_func = self._led_func_row.get_selected()
+        self._led_func_model.splice(0, self._led_func_model.get_n_items(), titles)
+        if prev_func != Gtk.INVALID_LIST_POSITION and prev_func < len(titles):
+            self._led_func_row.set_selected(prev_func)
+
+        self._led_free_keys = free_keys(self._layers, targets)
+        labels = [f"Fn + {key_label(r, c)}  ({r},{c})" for r, c in self._led_free_keys]
+        self._led_key_model.splice(0, self._led_key_model.get_n_items(), labels)
+        self._led_assign_btn.set_sensitive(bool(self._led_free_keys))
+
+    def _on_led_assign_clicked(self) -> None:
+        f_idx = self._led_func_row.get_selected()
+        k_idx = self._led_key_row.get_selected()
+        if f_idx >= len(LED_FUNCTIONS) or k_idx >= len(self._led_free_keys):
+            self._toast("Hãy chọn chức năng và phím trống")
+            return
+        code, title = LED_FUNCTIONS[f_idx]
+        r, c = self._led_free_keys[k_idx]
+        targets = self._led_target_layers()
+
+        def work() -> None:
+            for layer in targets:
+                self._client.set_keycode(layer, r, c, code)
+
+        def done(_res: object) -> None:
+            for layer in targets:
+                self._layers[layer][r][c] = code
+            self._refresh_keymap_buttons()
+            self._update_selected_key_inspector()
+            self._refresh_led_shortcuts()
+            layers_txt = " + ".join(f"L{l}" for l in targets)
+            self._toast(f"Đã gán {title} → Fn + {key_label(r, c)} ({layers_txt})")
+
+        self._run_bg(work, done)
+
+    # ---------------- Raw VIA Lighting (advanced) ----------------
 
     def _apply_rgb_to_widgets(self, state: RgbState) -> None:
-        self._suppress_rgb_signals = True
-        try:
-            eff_idx = max(0, min(MAX_EFFECT_ID, state.effect))
-            self._effect_row.set_selected(eff_idx)
-            self._bri_scale.set_value(state.brightness)
-            self._spd_scale.set_value(min(MAX_SPEED_ID, state.speed))
-            self._hue_scale.set_value(state.hue)
-            self._sat_scale.set_value(state.sat)
-
-            r, g, b = qmk_hsv_to_rgb(state.hue, state.sat, 255)
-            rgba = Gdk.RGBA()
-            rgba.red, rgba.green, rgba.blue, rgba.alpha = r / 255.0, g / 255.0, b / 255.0, 1.0
-            self._color_btn.set_rgba(rgba)
-            self._update_rgb_labels(state)
-        finally:
-            self._suppress_rgb_signals = False
-
-    def _update_rgb_labels(self, state: RgbState) -> None:
-        pct = round(state.brightness * 100 / 255)
-        self._bri_val_lbl.set_text(f"{state.brightness:3d} ({pct}%)")
-        self._spd_val_lbl.set_text(f"{state.speed}")
-        self._hue_val_lbl.set_text(f"{state.hue}")
-        self._sat_val_lbl.set_text(f"{state.sat}")
-
-        r, g, b = qmk_hsv_to_rgb(state.hue, state.sat, max(40, state.brightness))
-        self._rgb_swatch_css.load_from_string(
-            f".rgb-swatch {{ background-color: rgb({r}, {g}, {b}); }}"
-        )
-        self._rgb_summary_lbl.set_text(
-            f"Eff={state.effect} | Bri={state.brightness} | Spd={state.speed} | HSV=({state.hue},{state.sat})"
-        )
+        self._effect_row.set_selected(max(0, min(MAX_EFFECT_ID, state.effect)))
+        self._bri_scale.set_value(state.brightness)
+        self._spd_scale.set_value(min(MAX_SPEED_ID, state.speed))
+        self._hue_scale.set_value(state.hue)
+        self._sat_scale.set_value(state.sat)
 
     def _read_rgb_from_widgets(self) -> RgbState:
         return RgbState(
@@ -724,88 +706,27 @@ class FurycubeWindow(Adw.ApplicationWindow):
             sat=int(round(self._sat_scale.get_value())),
         ).clamp()
 
-    def _on_color_dialog_picked(self, *_args: object) -> None:
-        if self._suppress_rgb_signals:
-            return
-        rgba = self._color_btn.get_rgba()
-        h, s, _ = rgb_to_qmk_hsv(
-            round(rgba.red * 255),
-            round(rgba.green * 255),
-            round(rgba.blue * 255),
-        )
-        self._suppress_rgb_signals = True
-        try:
-            self._hue_scale.set_value(h)
-            self._sat_scale.set_value(s)
-        finally:
-            self._suppress_rgb_signals = False
-        self._on_rgb_control_changed()
-
-    def _on_rgb_control_changed(self, *_args: object) -> None:
-        if self._suppress_rgb_signals:
-            return
-        state = self._read_rgb_from_widgets()
-        self._rgb_state = state
-
-        r, g, b = qmk_hsv_to_rgb(state.hue, state.sat, 255)
-        rgba = Gdk.RGBA()
-        rgba.red, rgba.green, rgba.blue, rgba.alpha = r / 255.0, g / 255.0, b / 255.0, 1.0
-        self._suppress_rgb_signals = True
-        try:
-            self._color_btn.set_rgba(rgba)
-        finally:
-            self._suppress_rgb_signals = False
-        self._update_rgb_labels(state)
-
-        if self._rgb_debounce_id:
-            GLib.source_remove(self._rgb_debounce_id)
-        self._rgb_debounce_id = GLib.timeout_add(70, self._flush_rgb_debounced)
-
-    def _flush_rgb_debounced(self) -> bool:
-        self._rgb_debounce_id = 0
-        state = self._rgb_state
-        mode = self._write_mode
-        if not self._transport.is_open:
-            return GLib.SOURCE_REMOVE
-        self._run_bg(lambda: self._client.set_rgb(state, mode=mode), lambda _r: None)
-        return GLib.SOURCE_REMOVE
-
-    def _apply_preset(self, hue: int, sat: int, bri: int) -> None:
-        cur = self._read_rgb_from_widgets()
-        cur.hue = hue
-        cur.sat = sat
-        cur.brightness = bri
-        self._rgb_state = cur
-        self._apply_rgb_to_widgets(cur)
-        mode = self._write_mode
-        self._run_bg(
-            lambda: self._client.set_rgb(cur, mode=mode),
-            lambda _r: self._toast("Đã gửi màu LED xuống RAM bàn phím"),
-        )
-
     def _on_write_mode_changed(self, combo: Adw.ComboRow, _pspec: object) -> None:
         idx = combo.get_selected()
         self._write_mode = ("both", "v9", "v11")[idx] if idx < 3 else "both"
 
     def _reload_rgb_async(self) -> None:
-        self._run_bg(
-            self._client.get_rgb,
-            lambda rgb: (
-                setattr(self, "_rgb_state", rgb),
-                self._apply_rgb_to_widgets(rgb),
-                self._toast("Đã đọc lại thông số LED từ bàn phím"),
-            ),
-        )
+        def done(rgb: RgbState) -> None:
+            self._rgb_state = rgb
+            self._apply_rgb_to_widgets(rgb)
+            self._toast(
+                f"0x08 trả về: eff={rgb.effect} bri={rgb.brightness} spd={rgb.speed} hue={rgb.hue} sat={rgb.sat}"
+            )
 
-    def _save_rgb_async(self) -> None:
+        self._run_bg(self._client.get_rgb, done)
+
+    def _send_rgb_test_async(self) -> None:
         state = self._read_rgb_from_widgets()
         mode = self._write_mode
-
-        def work() -> None:
-            self._client.set_rgb(state, mode=mode)
-            self._client.save_rgb(mode=mode)
-
-        self._run_bg(work, lambda _r: self._toast("Đã gửi lệnh lưu LED vào EEPROM bàn phím"))
+        self._run_bg(
+            lambda: self._client.set_rgb(state, mode=mode),
+            lambda _r: self._toast("Đã gửi gói 0x07 (RAM). Kiểm tra đèn vật lý có đổi không."),
+        )
 
     # ---------------- Keymap Handlers ----------------
 
@@ -910,6 +831,7 @@ class FurycubeWindow(Adw.ApplicationWindow):
             self._layers[layer][r][c] = code
             self._refresh_keymap_buttons()
             self._update_selected_key_inspector()
+            self._refresh_led_shortcuts()
             self._toast(f"Đã gán L{layer} ({r},{c}) → {keycode_name(code)}")
 
         self._run_bg(work, done)
@@ -967,6 +889,7 @@ class FurycubeWindow(Adw.ApplicationWindow):
             self._refresh_keymap_buttons()
             self._update_selected_key_inspector()
             self._apply_rgb_to_widgets(self._rgb_state)
+            self._refresh_led_shortcuts()
             self._apply_macros_to_widgets()
             st = res["stats"]
             self._toast(f"Đã khôi phục: cập nhật {st['keys_updated']} phím")

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (v0.2.0)
+
+### Thay đổi
+- GUI: tab **Keymap (4 Layer)** được đưa lên làm tab đầu tiên / mặc định.
+- GUI: thay tab *Đèn LED RGB* (slider không tác dụng trên fw `v10.04`) bằng tab **Phím tắt LED**:
+  - Tự quét Layer 0–3 thực tế để liệt kê tổ hợp chỉnh đèn hiện có (VD `Fn + PgDn` → `FC_RGB_MODE`).
+  - **Gán nhanh** chức năng LED (`FC_RGB_TOG`, `FC_RGB_MODE`, `FC_RGB_COLOR`, `FC_WHITE`, …) vào phím trống trên Win Fn / Mac Fn / cả hai.
+  - Gói VIA Lighting thô (`0x07`/`0x08`) chuyển vào mục *Nâng cao*, bỏ preset màu và nút lưu EEPROM.
+- CLI: chạy `furycube-f75-ctl` không tham số sẽ mở GUI.
+- CLI: thêm `furycube-f75-ctl led shortcuts [--json]`.
+- Module mới `furycube_ctl/led_shortcuts.py` + `tests/test_led_shortcuts.py`.
+
 ## v0.1.0 (2026-11-27)
 
 ### Tính năng ban đầu
