@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Furycube F75 Ultra Control
+Comment=Chỉnh keymap, macro, LED RGB và xem thông tin Furycube F75 Ultra
+Exec=furycube-f75-gui
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Settings;HardwareSettings;
+Keywords=keyboard;furycube;f75;via;rgb;keymap;
+StartupNotify=true
